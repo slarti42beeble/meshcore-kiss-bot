@@ -21,9 +21,23 @@ Add `-v` for debug logging with raw packet hex. Dependencies: `pyserial`, `crypt
 `--timezone` (default `America/Los_Angeles`, owner's choice); `messages.ts` stays unix time. Rows
 logged before this change have UTC `iso` values ending in `Z`.
 
+### Where the live bot runs
+
+- Development is on the owner's Windows PC; the live bot runs on a **Debian server** as a systemd
+  service, `meshcore_kiss_bot.service`, using the system `/usr/bin/python3`.
+- **Merging to `main` does not update it.** The owner copies `meshcore_kiss_bot.py` to the server
+  by hand, then runs `sudo systemctl restart meshcore_kiss_bot`. After a merge, remind them, and
+  say so if `requirements.txt` or the service's options also need to change.
+- Logs: `journalctl -u meshcore_kiss_bot -f`, plus the `--log-file`. `--db` and `--log-file` are
+  relative paths by default, so they land in the service's `WorkingDirectory` (`/` if unset).
+- The modem is given as `/dev/serial/by-id/...`, which stays the same when `ttyUSB` numbers change.
+- The live bot's name is `East Sooke MeshBot`, longer than the default, which leaves less room in
+  channel replies (see `reply_limit()`). Check message lengths with that name, not just `MeshBot`.
+- This repo is public: keep the server's hostname, home paths and the node's position out of it.
+
 ## Status — read this first
 
-- **Running on real hardware since 2026-10.** The owner runs it on Windows with a KISS-modem node
+- **Running on real hardware since 2026-10.** The owner runs it with a KISS-modem node
   on a live mesh that uses region transport codes (TRANSPORT_FLOOD from companion apps) and
   3-byte path hashes. Confirmed working there (2026-10-10, from `-v` logs and the live database):
   - radio config, identity and signed adverts (repeaters re-flood them);
@@ -38,14 +52,14 @@ logged before this change have UTC `iso` values ending in `Z`.
   - `!wx` (2026-10-12): live Open-Meteo fetch and reply on the radio;
   - new `!ping` format (2026-10-12), seen at 0 hops (the owner is next to the bot). Multi-hop
     paths, 3-byte IDs in the reply, distance and shortening are so far only simulated;
-  - `!8ball` (2026-10-12). The `(1/2)`/`(2/2)` reply split hasn't triggered on air yet (help
-    still fits in one message with the name `MeshBot`).
+  - `!8ball` (2026-10-12). The `(1/2)`/`(2/2)` reply split hasn't been confirmed on air yet;
+    `!help` should trigger it with the live bot's name.
 - **Not yet seen on air:** the no-ACK path (flood fallback, route learning from PATH replies,
   flood backoff). There has been no `no_ack` row yet, so these are proven only by the
   simulated-modem test, which shows the code is self-consistent, not that firmware agrees.
 - Packet layouts were written from the MeshCore docs and recollection. If something fails on a
   real radio, suspect the layouts first (run with `-v` and compare raw hex).
-- The owner runs a *copy* of the script from another folder. If a real-radio bug looks like
+- The live bot is a hand-copied script (see above). If a real-radio bug looks like
   missing code, first check that copy matches `main`.
 
 ## Architecture (all in `meshcore_kiss_bot.py`)
@@ -66,6 +80,38 @@ logged before this change have UTC `iso` values ending in `Z`.
   holds each packet until its RxMeta (or the next frame / a read timeout) arrives.
 - **Dedupe**: the same packet arrives via many repeaters; `seen_before()` hashes the payload.
   Our own transmissions are pre-registered so repeater echoes don't loop back.
+
+## Database
+
+SQLite, created and upgraded by `BotDB` when it opens. Column comments are in its `CREATE TABLE`s.
+
+- `messages`: every rx and tx row. `in_reply_to` links a reply to its rx row; `status` is tx only.
+- `nodes`: public key, name, type and position from verified adverts. Losing it means the bot
+  can't DM anyone until it hears their advert again.
+- `hb_subs`: active heartbeat subscriptions and each subscriber's route.
+
+The live database must survive every update. `CREATE TABLE IF NOT EXISTS` does not change a table
+that already exists, so a new column also needs an `ALTER TABLE ... ADD COLUMN` at startup (copy
+the `nodes` lat/lon example in `BotDB`) and a test that opens an old-style database. Don't drop,
+rename or repurpose columns without asking the owner.
+
+## Tests
+
+`test_simulated_modem.py` is one script, not pytest: a single long `main()` runs the real `Bot`
+against an in-memory database, and the first failed `check(cond, label)` stops the run.
+
+- `FakeModem` replaces `serial.Serial`. `modem.inject(packet)` delivers a received packet (plus
+  its RxMeta); `modem.sent` lists the raw packets the bot transmitted.
+- `RemoteNode` (`alice`) plays a user's node: `send_dm()` and `send_req()` send to the bot, and it
+  ACKs the bot's DMs like firmware does. Set `reachable = False` or add to `dead_paths` to test
+  lost messages.
+- Usual pattern for a command: `modem.inject(chan_pkt("Carol: !cmd"))`, `await asyncio.sleep(0.4)`,
+  then `check(...)` on `channel_replies(modem)[-1]`. For DMs use `alice.send_dm()` and `dms_in()`.
+- Steps share state and run in order, so put a new one where it won't disturb its neighbours.
+- A new command-line option must also be added to the `argparse.Namespace` at the top of `main()`,
+  which bypasses the real parser and its defaults. Timings there are shortened (a "24 h" heartbeat
+  lasts 2.2 s).
+- No internet in tests: stub fetches, as `fake_fetch_wx` does.
 
 ## Protocol facts
 
@@ -107,10 +153,14 @@ Packet, encryption, ACK, telemetry and advert layouts are in the `meshcore-proto
   if no leg is known. ms = receive time - sender timestamp (omitted if negative or > 1 h).
   Shortening order to fit: 1-byte hashes, drop Rx'd, ms, RSSI. In DMs the route shown is the
   one we hold for them (a direct packet's path is used up on the way).
+- **Small commands**: `!time` (local time in `--timezone`), `!uptime` (since the bot started),
+  `!stats` (messages heard, distinct senders, messages sent, from the database, so it spans
+  restarts), `!echo <text>` (first 100 characters back), `!help`.
 - **`!8ball`**: random one of the classic 20 answers (`EIGHT_BALL`): `🎱 @name <answer>`.
 - **Long replies**: a handler may return a list of messages; `split_reply` splits text that
   won't fit `reply_limit()` (150 bytes minus `"<bot name>: "`) at spaces into `(1/2) ...`,
-  `(2/2) ...` (owner's request, for `!help`). With the name `MeshBot`, help still fits in one.
+  `(2/2) ...` (owner's request, for `!help`). Help fits in one with the name `MeshBot`, but
+  splits in two with the live name `East Sooke MeshBot`.
 - **`!wx`** (owner's request): fixed to East Sooke, BC (`WX_LAT/WX_LON` = the community, not the
   owner's node). Source: Open-Meteo `gem_seamless` (free, no key; owner was told scraping The
   Weather Network is fragile/against ToS and ECCC has no Sooke city page). Format follows the
